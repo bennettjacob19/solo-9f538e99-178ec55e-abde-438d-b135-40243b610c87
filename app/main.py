@@ -23,8 +23,13 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 import threading
+import time
 import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any, Optional
 
@@ -32,11 +37,32 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import RedirectResponse
 
 from . import firmware as fw
-from .schemas import InitRequest, PlanRequest, RebootRequest, StepRequest
+from . import watchdog as wd
+from .schemas import (
+    ConfirmRequest,
+    HangRequest,
+    InitRequest,
+    PlanRequest,
+    RebootRequest,
+    StepRequest,
+    WatchdogConfigRequest,
+)
 from .storage import Store, get_meta, set_meta
 
 OPS_LOCK = threading.RLock()
 store = Store()
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    # 网关服务进程登记自己：pid / 监听地址，供独立看门狗探测与回退时接管
+    with store.tx(immediate=True) as conn:
+        set_meta(conn, "gateway_pid", str(os.getpid()))
+        set_meta(conn, "gateway_host", os.environ.get("GATEWAY_HOST", "127.0.0.1"))
+        set_meta(conn, "gateway_port", os.environ.get("GATEWAY_PORT", "8000"))
+        set_meta(conn, "gateway_started_at", now_iso())
+    yield
+
 
 app = FastAPI(
     title="网关固件 A/B 分批传输与试启动回退演练",
@@ -45,9 +71,13 @@ app = FastAPI(
         "慢链路固件升级本地模拟：SQLite 持久化分区/进度，每页 256B、最多 16 页；"
         "支持备用区同页沿用、raw / XOR+zlib 两种传输编码、两项上限组合受理、"
         "单步传写、断点续装、SHA-256 校验门、试启动确认与未确认回退。\n\n"
+        "独立看门狗（`python -m app.watchdog`）探测试启动中的网关进程，"
+        "未确认的试启动连续无响应达到时限（`PUT /api/watchdog/config`）即自动回退旧区；"
+        "`POST /api/admin/hang` 可挂起实际提供 API 的进程做演练。\n\n"
         "交互入口：先 `POST /api/admin/init` 初始化 A/B（默认从 A 启动），"
         "可用 `GET /demo/plan-request` 生成可直接提交的目标镜像请求体。"
     ),
+    lifespan=lifespan,
 )
 
 
@@ -76,11 +106,24 @@ def boot_state(conn) -> dict[str, Any]:
             set_meta(conn, "active_session_id", None)
         else:
             active_status = row["status"]
+    trial_started_ts = get_meta(conn, "trial_started_ts")
+    trial_started_at = None
+    if trial_started_ts:
+        try:
+            trial_started_at = datetime.fromtimestamp(
+                float(trial_started_ts), tz=timezone.utc
+            ).isoformat(timespec="milliseconds")
+        except ValueError:
+            trial_started_at = None
+    trial_boot = get_meta(conn, "trial_boot_id")
     return {
         "initialized": initialized,
         "confirmed_slot": get_meta(conn, "confirmed_slot") if initialized else None,
         "boot_phase": get_meta(conn, "boot_phase", "normal") if initialized else None,
         "trial_slot": get_meta(conn, "trial_slot") or None,
+        "current_boot_id": int(get_meta(conn, "boot_seq", "0") or 0) if initialized else None,
+        "trial_boot_id": int(trial_boot) if trial_boot else None,
+        "trial_started_at": trial_started_at,
         "active_session_id": active_id,
         "active_session_status": active_status,
     }
@@ -233,10 +276,11 @@ def add_boot_event(
     boot_role: Optional[str],
     reason: str,
     summary: Optional[dict],
+    boot_id: Optional[int] = None,
 ) -> int:
     cur = conn.execute(
-        "INSERT INTO boot_events(at, event_type, selected_slot, boot_role, reason, summary_json)"
-        " VALUES(?,?,?,?,?,?)",
+        "INSERT INTO boot_events(at, event_type, selected_slot, boot_role, reason,"
+        " summary_json, boot_id) VALUES(?,?,?,?,?,?,?)",
         (
             now_iso(),
             event_type,
@@ -244,9 +288,17 @@ def add_boot_event(
             boot_role,
             reason,
             json.dumps(summary or {}, ensure_ascii=False),
+            boot_id,
         ),
     )
     return cur.lastrowid
+
+
+def next_boot_id(conn) -> int:
+    """发放新的启动号（单调递增）。"""
+    boot_id = int(get_meta(conn, "boot_seq", "0") or 0) + 1
+    set_meta(conn, "boot_seq", str(boot_id))
+    return boot_id
 
 
 # --------------------------------------------------------------------------- #
@@ -272,7 +324,13 @@ def root() -> dict:
 @app.get("/api/health", tags=["meta"])
 def health() -> dict:
     with store.tx() as conn:
-        return {"ok": True, "time": now_iso(), "boot_state": boot_state(conn)}
+        return {
+            "ok": True,
+            "time": now_iso(),
+            "pid": os.getpid(),
+            "boot_id": int(get_meta(conn, "boot_seq", "0") or 0),
+            "boot_state": boot_state(conn),
+        }
 
 
 # --------------------------------------------------------------------------- #
@@ -316,6 +374,16 @@ def initialize(req: InitRequest) -> dict:
         set_meta(conn, "boot_phase", "normal")
         set_meta(conn, "trial_slot", None)
         set_meta(conn, "active_session_id", None)
+        set_meta(conn, "boot_seq", "1")
+        # meta 已整体清空：重新登记本网关进程身份，供看门狗探测/回退
+        set_meta(conn, "gateway_pid", str(os.getpid()))
+        set_meta(conn, "gateway_host", os.environ.get("GATEWAY_HOST", "127.0.0.1"))
+        set_meta(conn, "gateway_port", os.environ.get("GATEWAY_PORT", "8000"))
+        set_meta(conn, "gateway_started_at", now_iso())
+        # 看门狗配置/指标恢复默认（meta 已整体清空）
+        for key, default in wd.CONFIG_DEFAULTS.items():
+            set_meta(conn, key, str(default))
+        set_meta(conn, "gateway_peak_rss_bytes", "0")
         summaries = {
             "A": fw.image_summary(image_a),
             "B": fw.image_summary(image_b),
@@ -331,6 +399,7 @@ def initialize(req: InitRequest) -> dict:
                 **fw.image_summary(image_a),
                 "partitions": summaries,
             },
+            boot_id=1,
         )
         state = boot_state(conn)
 
@@ -734,7 +803,7 @@ def get_boot_state() -> dict:
 def reboot(req: Optional[RebootRequest] = None) -> dict:
     """模拟一次设备重启：按当前安装/确认状态选择分区，并真实读取分区算摘要。"""
     req = req or RebootRequest()
-    with OPS_LOCK, store.tx() as conn:
+    with OPS_LOCK, store.tx(immediate=True) as conn:
         require_initialized(conn)
         state = boot_state(conn)
         confirmed = state["confirmed_slot"]
@@ -745,6 +814,7 @@ def reboot(req: Optional[RebootRequest] = None) -> dict:
         selected_slot: str
         role: str
         reason: str
+        boot_id = next_boot_id(conn)
 
         if phase == "trial":
             # 试启动后未确认，又重启 -> 回旧区
@@ -763,6 +833,8 @@ def reboot(req: Optional[RebootRequest] = None) -> dict:
                 )
             set_meta(conn, "boot_phase", "normal")
             set_meta(conn, "trial_slot", None)
+            set_meta(conn, "trial_boot_id", None)
+            set_meta(conn, "trial_started_ts", None)
             set_meta(conn, "active_session_id", None)
 
         elif active_id and active_status == "verified":
@@ -778,6 +850,8 @@ def reboot(req: Optional[RebootRequest] = None) -> dict:
             )
             set_meta(conn, "boot_phase", "trial")
             set_meta(conn, "trial_slot", selected_slot)
+            set_meta(conn, "trial_boot_id", str(boot_id))
+            set_meta(conn, "trial_started_ts", repr(time.time()))
 
         elif active_id and active_status == "installing":
             selected_slot = confirmed
@@ -808,10 +882,12 @@ def reboot(req: Optional[RebootRequest] = None) -> dict:
             boot_role=role,
             reason=(reason + (f"；备注: {req.note}" if req.note else "")),
             summary=summary,
+            boot_id=boot_id,
         )
         result = {
             "event_id": event_id,
             "at": now_iso(),
+            "boot_id": boot_id,
             "selected_slot": selected_slot,
             "role": role,
             "trial": role == "trial",
@@ -824,9 +900,13 @@ def reboot(req: Optional[RebootRequest] = None) -> dict:
 
 
 @app.post("/api/boot/confirm", tags=["boot"])
-def confirm_trial() -> dict:
-    """确认当前试启动区为新的默认启动区（仅此入口修改 confirmed_slot）。"""
-    with OPS_LOCK, store.tx() as conn:
+def confirm_trial(req: ConfirmRequest) -> dict:
+    """确认当前试启动区为新的默认启动区（仅此入口修改 confirmed_slot）。
+
+    确认必须携带启动号：与当前试启动启动号一致才受理；
+    与看门狗超时回退“先提交者胜”——若回退已提交，本确认返回 409。
+    """
+    with OPS_LOCK, store.tx(immediate=True) as conn:
         require_initialized(conn)
         state = boot_state(conn)
         if state["boot_phase"] != "trial" or not state["trial_slot"]:
@@ -834,8 +914,22 @@ def confirm_trial() -> dict:
                 status_code=409,
                 detail={
                     "code": "NO_PENDING_TRIAL",
-                    "message": "只有试启动之后才能确认；当前没有未确认的试启动",
+                    "message": "只有试启动之后才能确认；当前没有未确认的试启动"
+                    "（若看门狗已超时回退，以先提交的回退为准）",
+                    "submitted_boot_id": req.boot_id,
                     "boot_state": state,
+                },
+            )
+        trial_boot_id = state["trial_boot_id"]
+        if req.boot_id != trial_boot_id:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "STALE_BOOT_ID",
+                    "message": "确认携带的启动号与当前试启动不符；"
+                    "旧启动号的确认不影响当前/后续试启动",
+                    "submitted_boot_id": req.boot_id,
+                    "current_trial_boot_id": trial_boot_id,
                 },
             )
         trial_slot = state["trial_slot"]
@@ -843,6 +937,8 @@ def confirm_trial() -> dict:
         set_meta(conn, "confirmed_slot", trial_slot)
         set_meta(conn, "boot_phase", "normal")
         set_meta(conn, "trial_slot", None)
+        set_meta(conn, "trial_boot_id", None)
+        set_meta(conn, "trial_started_ts", None)
         if active_id:
             conn.execute(
                 "UPDATE sessions SET status='confirmed', updated_at=? WHERE id=?",
@@ -859,11 +955,13 @@ def confirm_trial() -> dict:
             event_type="confirm",
             selected_slot=trial_slot,
             boot_role="confirmed",
-            reason=f"试启动检查通过，确认 {trial_slot} 为新的默认启动区",
+            reason=f"试启动检查通过，确认 {trial_slot} 为新的默认启动区（启动号 {trial_boot_id}）",
             summary=summary,
+            boot_id=trial_boot_id,
         )
         return {
             "confirmed_slot": trial_slot,
+            "boot_id": trial_boot_id,
             "event_id": event_id,
             "summary": summary,
             "boot_state": boot_state(conn),
@@ -887,11 +985,183 @@ def boot_logs(limit: int = 50) -> dict:
                     "event_type": r["event_type"],
                     "selected_slot": r["selected_slot"],
                     "boot_role": r["boot_role"],
+                    "boot_id": r["boot_id"],
                     "reason": r["reason"],
                     "summary": json.loads(r["summary_json"]),
                 }
             )
         return {"events": events, "boot_state": boot_state(conn)}
+
+
+# --------------------------------------------------------------------------- #
+# 独立看门狗：配置 / 状态 / 回退报告
+# --------------------------------------------------------------------------- #
+
+@app.get("/api/watchdog/config", tags=["watchdog"])
+def get_watchdog_config() -> dict:
+    with store.tx() as conn:
+        require_initialized(conn)
+        return {"config": wd.cfg_short(wd.load_config(conn))}
+
+
+@app.put("/api/watchdog/config", tags=["watchdog"])
+def put_watchdog_config(req: WatchdogConfigRequest) -> dict:
+    """设置试启动无响应时限、探测参数与旧区模拟冷启动延时（看门狗每周期重读，即时生效）。"""
+    mapping = {
+        "unresponsive_timeout_ms": "wd_cfg_unresponsive_timeout_ms",
+        "probe_interval_ms": "wd_cfg_probe_interval_ms",
+        "probe_timeout_ms": "wd_cfg_probe_timeout_ms",
+        "cold_start_delay_ms": "wd_cfg_cold_start_delay_ms",
+    }
+    with OPS_LOCK, store.tx(immediate=True) as conn:
+        require_initialized(conn)
+        changed = {}
+        for field, key in mapping.items():
+            value = getattr(req, field)
+            if value is not None:
+                set_meta(conn, key, str(value))
+                changed[field] = value
+        if req.reset_metrics:
+            set_meta(conn, "gateway_peak_rss_bytes", "0")
+        cfg = wd.load_config(conn)
+    return {
+        "updated": changed,
+        "metrics_reset": req.reset_metrics,
+        "config": wd.cfg_short(cfg),
+        "note": "独立看门狗每个探测周期重读配置，即时生效",
+    }
+
+
+@app.get("/api/watchdog/status", tags=["watchdog"])
+def watchdog_status() -> dict:
+    with store.tx() as conn:
+        require_initialized(conn)
+        st = wd.snapshot(conn)
+        peak = int(get_meta(conn, "gateway_peak_rss_bytes", "0") or 0)
+        beat_at = wd._f(get_meta(conn, "wd_beat_at"))
+        wd_pid = wd._i(get_meta(conn, "wd_pid"))
+        report_raw = get_meta(conn, "wd_last_report")
+
+    now = time.time()
+    interval_s = max(0.05, st["cfg"]["wd_cfg_probe_interval_ms"] / 1000.0)
+    timing = None
+    if st["boot_phase"] == "trial" and st["trial_boot_id"] is not None:
+        base = wd.unresponsive_base(
+            st["last_ok_boot_id"], st["last_ok_at"],
+            st["trial_boot_id"], st["trial_started_ts"] or now,
+        )
+        elapsed_ms = round((now - base) * 1000, 1)
+        timeout_ms = st["cfg"]["wd_cfg_unresponsive_timeout_ms"]
+        timing = {
+            "trial_boot_id": st["trial_boot_id"],
+            "unresponsive_ms": elapsed_ms,
+            "timeout_ms": timeout_ms,
+            "remaining_ms": round(max(0.0, timeout_ms - elapsed_ms), 1),
+            "timing_base": "last_probe_ok" if (
+                st["last_ok_boot_id"] == st["trial_boot_id"] and st["last_ok_at"]
+            ) else "trial_started",
+        }
+    rss, hwm = (None, None)
+    if st["gateway_pid"]:
+        rss, hwm = wd.read_rss_bytes(st["gateway_pid"])
+    return {
+        "watchdog": {
+            "pid": wd_pid,
+            "alive": bool(beat_at and (now - beat_at) < max(3 * interval_s, 2.0)),
+            "last_beat_at": (
+                datetime.fromtimestamp(beat_at, tz=timezone.utc).isoformat(
+                    timespec="milliseconds"
+                ) if beat_at else None
+            ),
+        },
+        "config": wd.cfg_short(st["cfg"]),
+        "timing": timing,
+        "last_probe_ok": {
+            "boot_id": st["last_ok_boot_id"],
+            "at": (
+                datetime.fromtimestamp(st["last_ok_at"], tz=timezone.utc).isoformat(
+                    timespec="milliseconds"
+                ) if st["last_ok_at"] else None
+            ),
+        },
+        "rollback_in_progress": st["rollback"],
+        "gateway": {
+            "pid": st["gateway_pid"],
+            "alive": bool(st["gateway_pid"] and wd.pid_alive(st["gateway_pid"])),
+            "rss_bytes": rss,
+            "hwm_bytes": hwm,
+            "peak_rss_bytes": peak,
+        },
+        "last_report": json.loads(report_raw) if report_raw else None,
+        "boot_state": None if not st["initialized"] else {
+            "confirmed_slot": st["confirmed_slot"],
+            "boot_phase": st["boot_phase"],
+            "trial_slot": st["trial_slot"],
+            "trial_boot_id": st["trial_boot_id"],
+        },
+    }
+
+
+@app.get("/api/watchdog/report", tags=["watchdog"])
+def watchdog_report() -> dict:
+    """最近一次看门狗回退的报告：判定超时 -> 恢复服务用时、演练期间网关进程峰值。"""
+    with store.tx() as conn:
+        require_initialized(conn)
+        report_raw = get_meta(conn, "wd_last_report")
+        peak = int(get_meta(conn, "gateway_peak_rss_bytes", "0") or 0)
+    return {
+        "report": json.loads(report_raw) if report_raw else None,
+        "gateway_peak_rss_bytes": peak,
+    }
+
+
+# --------------------------------------------------------------------------- #
+# 演练辅助：挂起实际提供 API 的进程（SIGSTOP），模拟试启动卡死
+# --------------------------------------------------------------------------- #
+
+_HANG_HELPER = """
+import os, signal, sys, time
+pid = int(sys.argv[1]); delay = float(sys.argv[2]); sec = sys.argv[3]
+time.sleep(delay)
+try:
+    os.kill(pid, signal.SIGSTOP)
+except ProcessLookupError:
+    sys.exit(0)
+if sec:
+    time.sleep(float(sec))
+    try:
+        os.kill(pid, signal.SIGCONT)
+    except ProcessLookupError:
+        pass
+"""
+
+
+@app.post("/api/admin/hang", tags=["admin"])
+def hang_gateway(req: HangRequest) -> dict:
+    """挂起实际提供 API 的本进程（SIGSTOP），用于演练看门狗超时回退。
+
+    先返回本响应，delay_ms 后真正挂起；seconds 留空则一直挂起
+    （由看门狗回退时 SIGKILL，或外部 SIGCONT 恢复）。
+    """
+    pid = os.getpid()
+    subprocess.Popen(  # noqa: S603 - 固定命令行
+        [
+            sys.executable, "-I", "-c", _HANG_HELPER,
+            str(pid), str(req.delay_ms / 1000.0), str(req.seconds or ""),
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    return {
+        "scheduled": True,
+        "gateway_pid": pid,
+        "stop_in_ms": req.delay_ms,
+        "auto_resume_seconds": req.seconds,
+        "note": "本进程即将 SIGSTOP 挂起；看门狗探测将连续失败，"
+        "未确认的试启动达到无响应时限后会自动回退旧区",
+    }
 
 
 # --------------------------------------------------------------------------- #

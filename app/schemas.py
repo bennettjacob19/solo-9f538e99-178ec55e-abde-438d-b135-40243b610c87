@@ -61,3 +61,62 @@ class StepRequest(BaseModel):
 
 class RebootRequest(BaseModel):
     note: Optional[str] = Field(default=None, description="本次模拟重启的备注")
+
+
+class ConfirmRequest(BaseModel):
+    model_config = ConfigDict(
+        json_schema_extra={"example": {"boot_id": 3}}
+    )
+
+    boot_id: int = Field(
+        ge=1,
+        description="要确认的试启动启动号（必须等于当前试启动的 boot_id；"
+        "旧启动号的确认无效且不影响后续试启动）",
+    )
+
+
+class WatchdogConfigRequest(BaseModel):
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "unresponsive_timeout_ms": 5000,
+                "probe_interval_ms": 500,
+                "probe_timeout_ms": 1000,
+                "cold_start_delay_ms": 800,
+                "reset_metrics": False,
+            }
+        }
+    )
+
+    unresponsive_timeout_ms: Optional[int] = Field(
+        default=None, ge=200, le=600000,
+        description="试启动的无响应时限：未确认的试启动连续无响应达到该值即自动回退",
+    )
+    probe_interval_ms: Optional[int] = Field(
+        default=None, ge=50, le=60000, description="看门狗探测周期"
+    )
+    probe_timeout_ms: Optional[int] = Field(
+        default=None, ge=50, le=60000, description="单次探测 HTTP 超时"
+    )
+    cold_start_delay_ms: Optional[int] = Field(
+        default=None, ge=0, le=600000,
+        description="旧区模拟冷启动延时：回退时杀掉卡死进程后，延迟该时长再拉起旧区",
+    )
+    reset_metrics: bool = Field(
+        default=False, description="清零演练指标（网关服务进程峰值 RSS 等）"
+    )
+
+
+class HangRequest(BaseModel):
+    model_config = ConfigDict(
+        json_schema_extra={"example": {"seconds": None, "delay_ms": 300}}
+    )
+
+    seconds: Optional[float] = Field(
+        default=None, ge=0.1, le=600,
+        description="挂起时长（秒）；留空则一直挂起，直到看门狗回退杀掉进程或外部 SIGCONT",
+    )
+    delay_ms: int = Field(
+        default=300, ge=0, le=10000,
+        description="先返回本响应、再真正挂起（SIGSTOP）的延迟毫秒数",
+    )

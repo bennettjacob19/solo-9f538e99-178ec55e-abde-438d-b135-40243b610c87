@@ -339,7 +339,7 @@ def main() -> int:
               and st["trial_slot"] is None and st["active_session_id"] is None)
         code, cur = call("GET", f"/api/installs/{sid}")
         check("原会话标记 rolled_back", cur["session"]["status"] == "rolled_back")
-        code, cf = call("POST", "/api/boot/confirm")
+        code, cf = call("POST", "/api/boot/confirm", {"boot_id": rb["boot_id"]})
         check("无试启动时 confirm -> 409",
               code == 409 and cf["detail"]["code"] == "NO_PENDING_TRIAL")
 
@@ -363,7 +363,7 @@ def main() -> int:
         code, rb3 = call("POST", "/api/boot/reboot", {})
         check("再次试启动 B", rb3["role"] == "trial"
               and rb3["summary"]["sha256"] == sha_t)
-        code, cf = call("POST", "/api/boot/confirm")
+        code, cf = call("POST", "/api/boot/confirm", {"boot_id": rb3["boot_id"]})
         check("confirm 200 且 confirmed_slot=B",
               code == 200 and cf["confirmed_slot"] == "B"
               and cf["summary"]["sha256"] == sha_t)

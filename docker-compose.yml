@@ -8,9 +8,15 @@ services:
     environment:
       # 容器内 SQLite 路径，落在命名卷上，重启/重建容器进度不丢
       DB_PATH: /data/gateway.db
+      # 网关服务进程监听地址（看门狗探测与回退恢复均用此地址）
+      GATEWAY_HOST: 0.0.0.0
+      GATEWAY_PORT: "8000"
     volumes:
       - gateway-data:/data
     restart: unless-stopped
+    # 默认命令即 Dockerfile 的 CMD：python -m app.supervisor
+    # （同一容器内拉起网关服务进程 + 独立看门狗进程；
+    #   只跑网关可用 command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]）
 
 volumes:
   gateway-data:

@@ -64,7 +64,8 @@ CREATE TABLE IF NOT EXISTS boot_events (
     selected_slot TEXT,
     boot_role   TEXT,                       -- confirmed | trial | rollback
     reason      TEXT,
-    summary_json TEXT NOT NULL
+    summary_json TEXT NOT NULL,
+    boot_id     INTEGER                     -- 启动号：每次模拟启动/回退递增
 );
 """
 
@@ -87,28 +88,51 @@ class Store:
         self.init_schema()
 
     def connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.path, timeout=15)
+        # isolation_level=None：显式 BEGIN/COMMIT 由 tx() 管理，
+        # 这样看门狗进程与服务进程都能用 BEGIN IMMEDIATE 做“检查并提交”。
+        conn = sqlite3.connect(self.path, timeout=15, isolation_level=None)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA busy_timeout = 15000")
         return conn
 
     @contextmanager
-    def tx(self) -> Iterator[sqlite3.Connection]:
-        """事务上下文：正常退出提交，异常回滚，最终关闭连接。"""
+    def tx(self, *, immediate: bool = True) -> Iterator[sqlite3.Connection]:
+        """事务上下文：正常退出提交，异常回滚，最终关闭连接。
+
+        默认 BEGIN IMMEDIATE（进入即取写锁）：网关服务与独立看门狗两个进程
+        并发写时，deferred 事务的“读快照升级为写”会撞上 SQLITE_BUSY_SNAPSHOT
+        （busy_timeout 不重试），IMMEDIATE 则走 busy_timeout 等待，避免
+        database is locked。单写者模型下代价可忽略。
+        """
         conn = self.connect()
         try:
+            conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
             yield conn
-            conn.commit()
+            conn.execute("COMMIT")
         except Exception:
-            conn.rollback()
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
             raise
         finally:
             conn.close()
 
     def init_schema(self) -> None:
-        with self.tx() as conn:
+        conn = self.connect()
+        try:
             conn.executescript(SCHEMA)
+            # 老库迁移：boot_events 增加 boot_id 列（启动号）
+            cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(boot_events)").fetchall()
+            }
+            if "boot_id" not in cols:
+                conn.execute("ALTER TABLE boot_events ADD COLUMN boot_id INTEGER")
+        finally:
+            conn.close()
 
 
 def get_meta(conn: sqlite3.Connection, key: str, default: str | None = None) -> str | None:
